@@ -14,14 +14,15 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import time
 import unicodedata
 import uuid
 import zipfile
 from pathlib import Path
 
-from history import (MigrationError, ROLLOUT, UID, catalog, choose, components, dump_pages, line,
+from history import (MAPPINGS, MigrationError, ROLLOUT, UID, catalog, choose, components, indexed_continuation, dump_pages, line,
                      linked, map_pages, map_rollout, open_rollout, page_path, page_rows,
-                     page_layout, page_schema, portable_path, read_db, rollout_paths, walk_error)
+                     page_layout, page_schema, portable_path, read_db, rollout_paths, verify_checkpoint_span, walk_error)
 
 
 FORMAT = "codex-local-project/1"
@@ -49,6 +50,48 @@ def stream_copy(reader, writer=None):
 def checksum(path):
     with path.open("rb") as stream:
         return stream_copy(stream)
+
+
+def appended_to(original, current):
+    if current.stat().st_size <= original.stat().st_size:
+        return False
+    with original.open("rb") as source, current.open("rb") as dest:
+        return all(dest.read(len(block)) == block for block in iter(lambda: source.read(1024 * 1024), b""))
+
+
+def verify_prior_pages(db, layout, ident, staged, rollout, segment):
+    queries = {}
+    for table, columns in layout.items():
+        keys = [i for i, col in enumerate(columns) if col[4]]
+        if not keys:
+            raise MigrationError(f"Missing primary key in {table}")
+        clause = " AND ".join('"' + columns[i][0].replace('"', '""') + '"=?' for i in keys)
+        queries[table] = (f"SELECT * FROM {table} WHERE {clause}", keys)
+    with staged.open("rb") as stream:
+        for raw in stream:
+            table, row = json.loads(raw)
+            query, keys = queries[table]
+            actual = db.execute(query, [row[i] for i in keys]).fetchone()
+            if actual is None:
+                raise MigrationError(f"Missing pagination row for {ident}")
+            if table == "thread_history_projection_state":
+                names = [c[0] for c in layout[table]]
+                fields = ("next_rollout_byte_offset", "next_rollout_ordinal")
+                if not all(f in names for f in fields):
+                    raise MigrationError(f"Unrecognized continuation checkpoint for {ident}")
+                indexes = [names.index(f) for f in fields]
+                original = tuple(row[i] for i in indexes)
+                current = tuple(actual[i] for i in indexes)
+                if any(row[i] != actual[i] for i in range(len(row)) if i not in indexes):
+                    raise MigrationError(f"Other checkpoint fields changed for {ident}")
+                if segment:
+                    part, base = segment
+                    verify_checkpoint_span(rollout, original[0], original, base)
+                    verify_checkpoint_span(part, 0, base, current)
+                else:
+                    verify_checkpoint_span(rollout, original[0], original, current)
+            elif list(actual) != row:
+                raise MigrationError(f"An existing pagination row differs from the snapshot for {ident}")
 
 
 def signature(path):
@@ -121,7 +164,8 @@ def folder_entries(roots, exclude, handoff_only=False):
     files, dirs, skipped = [], [], []
     for i, root in enumerate(roots):
         seen = set()
-        for here, folders, names in os.walk(root, onerror=walk_error):
+        entries = [(root, [], sorted(HANDOFF_NOTES))] if handoff_only else os.walk(root, onerror=walk_error)
+        for here, folders, names in entries:
             current = Path(here)
             for name in sorted(folders + names):
                 path = current / name
@@ -132,10 +176,10 @@ def folder_entries(roots, exclude, handoff_only=False):
                 reason = None
                 if omitted(name) or any(fnmatch.fnmatch(rel, pattern) for pattern in exclude):
                     reason = "excluded"
-                elif handoff_only and (rel not in HANDOFF_NOTES or name in folders):
-                    reason = "outside handoff scope"
                 elif linked(path):
                     reason = "link"
+                elif handoff_only and not path.is_file():
+                    reason = "missing handoff document"
                 elif not (path.is_dir() or path.is_file()):
                     reason = "special file"
                 if reason:
@@ -240,8 +284,14 @@ def manifest(archive):
     if len(names) != len(set(names)) or names.count("manifest.json") != 1:
         raise MigrationError("Duplicate archive members or missing manifest")
     m = json.loads(archive.read("manifest.json"))
-    if m.get("format") != FORMAT or not isinstance(m.get("roots"), list) or not m["roots"]:
+    if not isinstance(m, dict) or m.get("format") != FORMAT or not isinstance(m.get("roots"), list) or not m["roots"]:
         raise MigrationError("Unsupported bundle format")
+    if (not all(isinstance(m.get(k), list) for k in ("files", "dirs", "threads"))
+            or not all(isinstance(row, dict) for k in ("files", "threads") for row in m[k])):
+        raise MigrationError("Invalid project manifest")
+    roots = [portable_path(value) for value in m["roots"]]
+    if len(set(roots)) != len(roots):
+        raise MigrationError("Duplicate source root in project manifest")
     expected = {"manifest.json"} | {f"files/{n}" for n in range(len(m["files"]))}
     ids = set()
     for s in m["threads"]:
@@ -263,6 +313,14 @@ def manifest(archive):
     return m
 
 
+def stage_pages(archive, session, schema, offsets, path, rollout):
+    ident = session["id"]
+    with archive.open(f"pages/{ident}") as source, path.open("wb") as out:
+        digest = map_pages(source, out, schema, session, offsets, rollout)
+    if digest != session["pages_sha256"]:
+        raise MigrationError(f"Pagination checksum mismatch: {ident}")
+
+
 def target_page_status(db, schema, ident, staged):
     rows = iter(page_rows(db, schema, ident))
     first = next(rows, None)
@@ -278,11 +336,31 @@ def target_page_status(db, schema, ident, staged):
 
 def native_empty_pages(scratch, executable):
     """Ask the target build to initialize its own schema in a disposable Codex home."""
-    from native import Server
-    exe = shutil.which(executable)
+    exe = shutil.which(executable) if executable else None
     if not exe:
         raise MigrationError("A new paginated database needs the target Codex CLI. Supply --codex-bin.")
-    probe = scratch / "native-schema"
+    # A Windows helper can retain this dummy directory briefly after app-server exits.
+    # Keep it separate from the staging directory, which contains real imported files.
+    probe = Path(tempfile.mkdtemp(prefix="codex-schema-probe-"))
+    try:
+        return initialize_pages(probe, scratch / "fresh-history.sqlite", exe)
+    finally:
+        for attempt in range(12):
+            try:
+                shutil.rmtree(probe)
+                break
+            except FileNotFoundError:
+                break
+            except OSError as exc:
+                if getattr(exc, "winerror", None) in (5, 32, 33) and attempt < 11:
+                    time.sleep(0.4)
+                    continue
+                print(f"Temporary schema probe could not be removed: {probe} ({exc})", file=sys.stderr)
+                break
+
+
+def initialize_pages(probe, dbfile, exe):
+    from native import Server
     ident = str(uuid.uuid4())
     folder = probe / "sessions/2026/01/01"
     folder.mkdir(parents=True)
@@ -294,7 +372,6 @@ def native_empty_pages(scratch, executable):
     with Server(exe, probe, probe) as server:
         server.call("thread/list", {"limit": 1})
         server.call("thread/turns/list", {"threadId": ident, "itemsView": "summary"})
-    dbfile = scratch / "fresh-history.sqlite"
     with read_db(page_path(probe)) as source, contextlib.closing(sqlite3.connect(dbfile)) as target:
         if any(source.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() for table in page_schema(source)):
             raise MigrationError("This build's temporary history database is not empty")
@@ -311,10 +388,23 @@ def insert_pages(db, staged):
             db.execute(f"INSERT INTO {table} VALUES ({placeholders})", row)
 
 
+def backup_history(db, codex_dir):
+    backup_dir = codex_dir / "migration-backups"
+    check_chain(backup_dir)
+    backup_dir.mkdir(exist_ok=True, parents=True)
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup = backup_dir / f"thread_history_1-{stamp}-{uuid.uuid4().hex[:8]}.sqlite"
+    with contextlib.closing(sqlite3.connect(backup)) as copy:
+        db.backup(copy)
+    print(f"Local pre-import history backup: {backup}")
+
+
 class ImportPlan:
     def __init__(self):
         self.dirs = set()
         self.files = []
+        self.existing = {}
+        self.new_rollouts = {}
         self.claims = {}
         self.pages = {}
         self.new_pages = set()
@@ -342,6 +432,7 @@ class ImportPlan:
         if dest.exists():
             if not dest.is_file() or checksum(dest) != digest:
                 raise MigrationError(f"Content conflict; original kept: {dest}")
+            self.existing[dest] = signature(dest)
             self.same += 1
         else:
             os.chmod(staged, 0o600 | (mode & 0o177))
@@ -351,19 +442,11 @@ class ImportPlan:
 
     def apply(self, codex_dir):
         created, dirs = [], []
-        backup = None
         with contextlib.ExitStack() as stack:
             db = None
             if self.new_pages and not self.fresh:
                 db = stack.enter_context(contextlib.closing(sqlite3.connect(self.db_path.as_uri() + "?mode=rw", uri=True, timeout=8)))
-                backup_dir = codex_dir / "migration-backups"
-                check_chain(backup_dir)
-                backup_dir.mkdir(exist_ok=True, parents=True)
-                stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-                backup = backup_dir / f"thread_history_1-{stamp}-{uuid.uuid4().hex[:8]}.sqlite"
-                with contextlib.closing(sqlite3.connect(backup)) as copy:
-                    db.backup(copy)
-                print(f"Local pre-import history backup: {backup}")
+                backup_history(db, codex_dir)
                 db.execute("BEGIN IMMEDIATE")
                 if page_schema(db) != self.schema or page_layout(db, self.schema) != self.layout:
                     raise MigrationError("Pagination schema changed during preflight")
@@ -403,8 +486,101 @@ class ImportPlan:
                         path.rmdir()
                 raise
 
+    def apply_online(self, codex_dir, db_dir):
+        """Publish complete files without replacing active chats or exposing incomplete pagination."""
+        for folder in sorted(self.dirs, key=lambda p: len(p.parts)):
+            check_chain(folder)
+            folder.mkdir(parents=True, exist_ok=True)
+        with contextlib.ExitStack() as cleanup:
+            ready = []
+            for staged, dest in self.files:
+                check_chain(dest)
+                fd, name = tempfile.mkstemp(dir=dest.parent, prefix=".codex-import-", suffix=".tmp")
+                os.close(fd)
+                tmp = Path(name)
+                cleanup.callback(tmp.unlink, missing_ok=True)
+                shutil.copy2(staged, tmp)
+                ready.append((tmp, dest))
 
-def prepare(archive, m, codex_dir, db_dir, roots, scratch, executable):
+            for dest, before in self.existing.items():
+                check_chain(dest)
+                if not dest.is_file() or signature(dest) != before:
+                    raise MigrationError(f"Destination changed during preflight: {dest}")
+            if self.new_rollouts:
+                found = rollout_paths(codex_dir)
+                indexed, _ = catalog(db_dir)
+                for ident in self.new_rollouts:
+                    if ident in found or ident in indexed:
+                        raise MigrationError(f"Thread {ident} appeared during preflight. Recheck the bundle.")
+            for _, dest in ready:
+                check_chain(dest)
+                if dest.exists():
+                    raise MigrationError(f"Destination appeared during preflight: {dest}")
+
+            rollouts = {dest: ident for ident, dest in self.new_rollouts.items()}
+            for tmp, dest in ready:
+                if dest not in rollouts:
+                    publish_ready(tmp, dest)
+
+            db = None
+            if self.new_rollouts.keys() & self.pages.keys():
+                db = cleanup.enter_context(contextlib.closing(sqlite3.connect(
+                    self.db_path.as_uri() + "?mode=rw", uri=True, timeout=8)))
+                if self.new_pages:
+                    backup_history(db, codex_dir)
+            for tmp, dest in ready:
+                ident = rollouts.get(dest)
+                if ident is None:
+                    continue
+                if ident not in self.pages:
+                    publish_ready(tmp, dest)
+                    continue
+                self.publish_paginated(db, ident, tmp, dest, codex_dir, db_dir)
+
+    def publish_paginated(self, db, ident, tmp, dest, codex_dir, db_dir):
+        staged = self.pages[ident]
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if (db.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal"
+                    or page_schema(db) != self.schema or page_layout(db, self.schema) != self.layout):
+                raise MigrationError("The live history store changed during preflight.")
+            check_chain(dest)
+            if dest.exists():
+                raise MigrationError(f"Destination appeared during preflight: {dest}")
+            inserted = target_page_status(db, self.schema, ident, staged) == "new"
+            if inserted:
+                if ident not in self.new_pages:
+                    raise MigrationError(f"Pagination changed during preflight for {ident}")
+                insert_pages(db, staged)
+        # Readers must see committed pages before a rollout can be discovered. Hold a
+        # second writer lock through publication so a simultaneous retry or compensation
+        # cannot remove matching pages between the final verification and publication.
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if target_page_status(db, self.schema, ident, staged) != "same":
+                raise MigrationError(f"Pagination changed before publication for {ident}. Re-run preflight.")
+            try:
+                publish_ready(tmp, dest)
+            except (OSError, MigrationError):
+                if inserted and ident not in rollout_paths(codex_dir) and ident not in catalog(db_dir)[0]:
+                    for table in reversed(self.schema):
+                        db.execute(f"DELETE FROM {table} WHERE thread_id=?", (ident,))
+                    db.commit()
+                else:
+                    print(f"Publication stopped for {ident}. Preflight the same bundle to check existing history.",
+                          file=sys.stderr)
+                raise
+
+
+def publish_ready(tmp, dest):
+    check_chain(dest)
+    if os.name == "nt":
+        os.rename(tmp, dest)  # Windows refuses to replace a file at this name.
+    else:
+        os.link(tmp, dest)  # Both are in the destination directory.
+
+
+def prepare(archive, m, codex_dir, db_dir, roots, scratch, executable, online=False, allow_continued=False):
     old_roots = [portable_path(v) for v in m["roots"]]
     if len(roots) != len(old_roots):
         raise MigrationError(f"Supply {len(old_roots)} target --root folders in manifest order")
@@ -436,6 +612,8 @@ def prepare(archive, m, codex_dir, db_dir, roots, scratch, executable):
     registered, _ = catalog(db_dir)
     if any(s["mode"] == "paginated" for s in m["threads"]):
         if not any(db_dir.glob("thread_history_*.sqlite*")):
+            if online:
+                raise MigrationError("The target has no initialized pagination store. Use the offline import on this target.")
             plan.fresh = True
             plan.db_path = native_empty_pages(scratch, executable)
         else:
@@ -459,19 +637,55 @@ def prepare(archive, m, codex_dir, db_dir, roots, scratch, executable):
                 offsets, digest = map_rollout(source, out, ident, old_roots, roots)
             if digest != s["sha256"]:
                 raise MigrationError(f"Rollout checksum mismatch: {ident}")
-            plan.add(staged, dest, 0o600, s["mtime_ns"])
+            continued = False
+            if candidates:
+                check_chain(dest)
+                existing_hash = checksum(dest)
+                if checksum(staged) != existing_hash:
+                    continued = allow_continued and appended_to(staged, dest)
+                    for mapping in MAPPINGS[1:]:
+                        if continued:
+                            break
+                        older = scratch / f"previous-mapping-{ident}"
+                        with archive.open(f"rollouts/{ident}") as source, older.open("wb") as out:
+                            old_offsets, old_digest = map_rollout(source, out, ident, old_roots, roots, mapping=mapping)
+                        if old_digest != s["sha256"]:
+                            raise MigrationError(f"Rollout checksum mismatch: {ident}")
+                        continued = allow_continued and appended_to(older, dest)
+                        if checksum(older) == existing_hash or continued:
+                            staged, offsets = older, old_offsets
+                            break
+            else:
+                plan.new_rollouts[ident] = dest
+            if continued:
+                plan.claim(dest)
+                plan.existing[dest] = signature(dest)
+                plan.same += 1
+            else:
+                plan.add(staged, dest, 0o600, s["mtime_ns"])
             if s["mode"] == "paginated":
                 page_file = scratch / f"pages-{ident}"
-                with archive.open(f"pages/{ident}") as source, page_file.open("xb") as out:
-                    digest = map_pages(source, out, plan.schema, s, offsets)
-                if digest != s["pages_sha256"]:
-                    raise MigrationError(f"Pagination checksum mismatch: {ident}")
+                stage_pages(archive, s, plan.schema, offsets, page_file, staged)
+                indexed_path = registered.get(ident, {}).get("rollout_path")
+                segment = indexed_continuation(codex_dir, s, indexed_path) if candidates else None
+                if segment and not allow_continued:
+                    raise MigrationError(f"Thread {ident} has a later rollout. Verify the continuation before importing.")
+                if continued or segment:
+                    verify_prior_pages(db, plan.layout, ident, page_file, dest, segment)
+                    if segment:
+                        plan.existing[segment[0]] = signature(segment[0])
+                    continue
                 status = target_page_status(db, plan.schema, ident, page_file)
                 if status == "new":
+                    if online and candidates:
+                        raise MigrationError(f"Existing thread {ident} is missing its pagination. Repair it offline.")
                     plan.new_pages.add(ident)
-                elif not candidates:
+                elif not candidates and not online:
                     raise MigrationError(f"Orphan paginated history already exists on target: {ident}")
                 plan.pages[ident] = page_file
+        if online and any(ident in plan.pages for ident in plan.new_rollouts):
+            if db.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+                raise MigrationError("This target uses a different SQLite journal mode. Use offline import.")
     if plan.fresh:
         with contextlib.closing(sqlite3.connect(plan.db_path)) as new_db:
             for page_file in plan.pages.values():
@@ -532,11 +746,14 @@ def run_import(args):
         with tempfile.TemporaryDirectory(prefix="codex-project-check-") as tmp:
             if sum(i.file_size for i in archive.infolist()) > shutil.disk_usage(tmp).free:
                 raise MigrationError("Insufficient temporary space for preflight")
-            plan = prepare(archive, m, codex_dir, db_dir, roots, Path(tmp), args.codex_bin)
+            plan = prepare(archive, m, codex_dir, db_dir, roots, Path(tmp), args.codex_bin, args.online, allow_continued=True)
             print(f"Preflight OK: {len(plan.files)} new files (including rollouts), {plan.same} identical, "
                   f"{len(plan.new_pages)} new paginated histories.")
             if args.apply:
-                plan.apply(codex_dir)
+                if args.online:
+                    plan.apply_online(codex_dir, db_dir)
+                else:
+                    plan.apply(codex_dir)
                 print("File import complete. Verify history and register project membership in Codex.")
             else:
                 print("Preview only. Use --apply to import.")
@@ -569,6 +786,7 @@ def arguments():
             sub.add_argument("--sha256", help="whole ZIP hash from the source machine")
         if name == "import":
             sub.add_argument("--apply", action="store_true", help="write new files and paginated records after preflight")
+            sub.add_argument("--online", action="store_true", help="publish new threads while Codex is running; use an initialized compatible pagination store")
             sub.add_argument("--codex-bin", default="codex", help="target Codex CLI for initializing a new history store")
     return p.parse_args()
 

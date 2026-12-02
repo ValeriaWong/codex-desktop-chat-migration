@@ -12,11 +12,17 @@ export a ZIP, carry it over on a USB stick, import on the other side.
 
 ## What's in the package
 
-- `SKILL.md` — the full workflow in Chinese (55 lines)
-- `scripts/migrate.py` — `list` / `export` / `inspect` / `import`
+- `SKILL.md` — the full workflow in Chinese (88 lines)
+- `import-codex.cmd` / `bulk-sidebar.cmd` — Windows launchers: import (menu 1 preview, 2 import, 4 verify, 5/6 offline sidebar) and batch sidebar assignment
+- `scripts/import_bundle.py` — the import entry: single-project ZIPs, multi-project bundles, byte-split volumes (`.zip.001` / `.zip.002`, read in sequence, no reassembly), `--project-zip` to pick one sub-package
+- `scripts/migrate.py` — `list` / `export` / `inspect` / `import` / `transcript` (incl. `--handoff-only` text deltas)
 - `scripts/history.py` — rollout (`.jsonl` / `.jsonl.zst`) and SQLite history
+- `scripts/packages.py` — bundle reading, multi-volume streaming, whole-bundle SHA-256
+- `scripts/sidebar.py` + `scripts/desktop_batch.js` — batch sidebar assignment (offline merge, or via a draft chat in the running desktop app)
 - `scripts/native.py` — stdio client for the local Codex app-server
 - `scripts/project.py` — verify and register the project on the target machine
+- `tests/test_migration.py` — 10 unit tests (`python -B -m unittest discover -s tests`)
+- `使用教程.md` — the import tutorial in Chinese (first use, preview → import → verify, PowerShell usage, exit codes)
 
 Stdlib only. Python 3.10+ (`.zst` rollouts need `compression.zstd` from
 Python 3.14, or the `zstandard` module).
