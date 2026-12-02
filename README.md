@@ -5,6 +5,11 @@ computer, one project at a time, as an offline ZIP. Carry it over by USB,
 shared folder, or SSH, then import with a preflight check before anything is
 written. Conflicts are reported and both sides' originals are kept.
 
+Why this instead of remote control or SSH: when you switch computers,
+remote control sometimes can't reach the old machine, and SSH can feel
+insecure or just be more hassle than it's worth. This package needs neither —
+export a ZIP, carry it over on a USB stick, import on the other side.
+
 ## What's in the package
 
 - `SKILL.md` — the full workflow in Chinese (55 lines)
