@@ -1,6 +1,6 @@
 ---
 name: codex-desktop-chat-migration
-description: 跨电脑迁移、备份或导入 Codex 桌面端的本地项目聊天和工作目录。用于把项目文件、未提交修改、普通或归档聊天打成离线 ZIP，在另一台电脑映射路径、处理已有内容冲突并恢复项目归属。
+description: 跨电脑迁移、备份或导入 Codex 桌面端的本地项目聊天和工作目录。用于把项目文件、未提交修改、普通或归档聊天打成离线 ZIP，在另一台电脑映射路径并恢复项目归属，也支持携带接续文档和一条聊天的文本增量。
 ---
 
 # 迁移 Codex 桌面项目
@@ -23,6 +23,20 @@ python scripts/migrate.py export --root "D:/原项目" --bundle "E:/迁移/项�
 脚本会带走普通工作文件、隐藏文件、未跟踪文件、未提交修改和空目录。默认跳过 `.git/`、项目内的 `.codex/`、`.env` 和 `.env.*`（含 `.env.example`）、常见私钥、部分缓存、符号链接及 Windows 联接。按需要追加 `--exclude "相对路径模式"`。`manifest.json` 记录入包文件的大小和 SHA-256，排除的目录按整个目录列出。对照 `list --details` 检查哪些项目配置或模板仍需保留。核对过内容的文件可按确切路径单独复制。此筛选依据文件名，项目正文与聊天内容保留原样。
 
 需要保留 Git 提交和分支时，可另在源仓库用 `git bundle create "../仓库.bundle" --all` 把可达历史存到项目目录之外，并用 `git bundle verify "../仓库.bundle"` 验证。Git 历史会带走当时提交的内容，包括后来删除的文件。目标新目录先用 `git clone --no-checkout "仓库.bundle" "目标目录"`，用 `git -C "目标目录" read-tree HEAD` 建立索引，再导入工作文件。对比两端的 `git status --short --untracked-files=all`。源机仍存在、与 HEAD 一致且被迁移包排除的已跟踪文件，可在目标新副本用 `git restore --source=HEAD --worktree -- "确切相对路径"` 单独取回。源机有修改的文件要从源工作区取回。暂存区的独立改动、子模块仓库及 Git LFS 对象需要分别核对。聊天中引用的项目外附件也要按引用单独核对，将用户要的附件另行复制，并给出新位置。
+
+## 导出文本增量
+
+项目文件已迁移时，用文本增量携带接续所需的资料。把稳定的约定和经过核实的项目知识写入根目录的 AGENTS.md，把当前目标、已确认的决定、验证结果和下一步写入 HANDOFF.md。全局记忆库只作为核对资料，有用的项目结论可以摘取到文档中。核对聊天 ID，必要时按用户名下的项目归属和工作目录交叉确认。
+
+**--handoff-only** 要求一个项目根目录和一个明确的聊天 ID。归档只收录这两个 UTF-8 项目文档与该聊天的最新已保存快照，仍可按原有格式预检和导入。聊天快照包括历史回合以及聊天日志中已经保存的工具或附件数据。需要纯可读文本、需要单独复核外部附件，或目标已有同 ID 的不同快照时，可用 transcript 读取用户与 Codex 的已保存消息。在目标机已有的聊天中可用两份接续文档和读取出的最新消息继续工作。
+
+```text
+python scripts/migrate.py list --handoff-only --root "D:/原项目" --thread "聊天UUID" --details
+python scripts/migrate.py export --handoff-only --root "D:/原项目" --thread "聊天UUID" --bundle "E:/迁移/项目-文本增量.zip"
+python -X utf8 scripts/migrate.py transcript --bundle "E:/迁移/项目-文本增量.zip"
+```
+
+快照截至导出时已落盘的记录。若要把当前回合的结尾一并带走，从独立终端在该回合结束后重跑导出，使用新的 ZIP 名称。目标项目用实际工作目录作为 --root，预检时核对文件及同 ID 历史冲突。
 
 ## 在目标机导入
 

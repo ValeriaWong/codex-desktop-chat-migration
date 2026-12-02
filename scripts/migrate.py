@@ -25,6 +25,7 @@ from history import (MigrationError, ROLLOUT, UID, catalog, choose, components, 
 
 
 FORMAT = "codex-local-project/1"
+HANDOFF_NOTES = {"AGENTS.md", "HANDOFF.md"}
 OMIT = {".git", ".codex", ".ssh", ".aws", ".gnupg", ".kube", ".azure", ".netrc", "_netrc",
         ".npmrc", ".pypirc", ".git-credentials", ".envrc", "auth.json", "credentials.json",
         "id_rsa", "id_dsa", "id_ed25519", "id_ecdsa", "__pycache__", "node_modules", ".venv", ".ds_store"}
@@ -116,7 +117,7 @@ def paths_for(args, source):
     return codex_dir, db_dir, roots
 
 
-def folder_entries(roots, exclude):
+def folder_entries(roots, exclude, handoff_only=False):
     files, dirs, skipped = [], [], []
     for i, root in enumerate(roots):
         seen = set()
@@ -131,6 +132,8 @@ def folder_entries(roots, exclude):
                 reason = None
                 if omitted(name) or any(fnmatch.fnmatch(rel, pattern) for pattern in exclude):
                     reason = "excluded"
+                elif handoff_only and (rel not in HANDOFF_NOTES or name in folders):
+                    reason = "outside handoff scope"
                 elif linked(path):
                     reason = "link"
                 elif not (path.is_dir() or path.is_file()):
@@ -168,8 +171,17 @@ def show(m, details=False):
 
 def source_manifest(args):
     codex_dir, db_dir, roots = paths_for(args, True)
+    if args.handoff_only and (len(roots) != 1 or len(args.thread or []) != 1):
+        raise MigrationError("--handoff-only requires one project root and one explicit --thread")
     sessions, name, selection = choose(codex_dir, db_dir, roots, args.project_id, args.thread)
-    files, dirs, skipped = folder_entries(roots, args.exclude)
+    files, dirs, skipped = folder_entries(roots, args.exclude, args.handoff_only)
+    if args.handoff_only:
+        if {entry["path"] for entry in files} != HANDOFF_NOTES:
+            raise MigrationError("Place both AGENTS.md and HANDOFF.md in the project root")
+        for entry in files:
+            path = roots[0] / entry["path"]
+            if "\x00" in path.read_text(encoding="utf-8-sig"):
+                raise MigrationError(f"Expected a UTF-8 text document: {path.name}")
     m = {"format": FORMAT, "name": args.name or name, "selection": selection, "roots": list(map(str, roots)),
          "files": files, "dirs": dirs, "threads": sessions, "skipped": skipped, "page_schema": {}}
     return m, db_dir, roots
@@ -469,12 +481,48 @@ def prepare(archive, m, codex_dir, db_dir, roots, scratch, executable):
     return plan
 
 
+def print_transcript(archive, m):
+    if len(m["threads"]) != 1:
+        raise MigrationError("A transcript requires a bundle containing one thread")
+    session = m["threads"][0]
+    roles = {"UserMessage": "用户", "AgentMessage": "Codex",
+             "user_message": "用户", "agent_message": "Codex"}
+    digest, items, legacy = hashlib.sha256(), [], []
+    with archive.open("rollouts/" + session["id"]) as stream:
+        for raw in stream:
+            digest.update(raw)
+            event = json.loads(raw)
+            if event.get("type") != "event_msg":
+                continue
+            payload = event["payload"]
+            if payload["type"] == "item_completed":
+                item = payload["item"]
+                role = roles.get(item["type"])
+                if role:
+                    parts = [part["text"] for part in item["content"] if part["type"].lower() == "text"]
+                    if parts:
+                        items.append((role, "\n\n".join(parts)))
+            elif payload["type"] in roles and payload.get("message"):
+                legacy.append((roles[payload["type"]], payload["message"]))
+    if digest.hexdigest() != session["sha256"]:
+        raise MigrationError("Rollout checksum mismatch")
+    messages = items or legacy
+    if not messages:
+        raise MigrationError("No supported saved message events in this thread")
+    print("# " + (session["title"] or m["name"]))
+    for role, text in messages:
+        print(f"\n## {role}\n\n{text}")
+
+
 def run_import(args):
     bundle = Path(args.bundle).expanduser().resolve()
     if args.sha256 and checksum(bundle).lower() != args.sha256.lower():
         raise MigrationError("Bundle SHA-256 differs from the source copy")
     with zipfile.ZipFile(bundle) as archive:
         m = manifest(archive)
+        if args.command == "transcript":
+            print_transcript(archive, m)
+            return
         show(m, args.details)
         if args.command == "inspect":
             return
@@ -497,10 +545,11 @@ def run_import(args):
 def arguments():
     p = argparse.ArgumentParser(description=__doc__)
     commands = p.add_subparsers(dest="command", required=True)
-    for name in ("list", "export", "inspect", "import"):
+    for name in ("list", "export", "inspect", "import", "transcript"):
         sub = commands.add_parser(name)
-        sub.add_argument("--details", action="store_true", help="show thread IDs, source folders and exclusions")
-        if name != "inspect":
+        if name != "transcript":
+            sub.add_argument("--details", action="store_true", help="show thread IDs, source folders and exclusions")
+        if name in ("list", "export", "import"):
             sub.add_argument("--root", required=True, action="append", help="project folder; repeat in matching order for multiple roots")
             sub.add_argument("--codex-home", help="Codex storage directory on this machine")
             sub.add_argument("--db-dir", help="SQLite directory when configured separately")
@@ -510,11 +559,13 @@ def arguments():
             scope.add_argument("--thread", action="append", help="explicit thread UUID; repeat to select several")
             sub.add_argument("--exclude", action="append", default=[], help="additional project-relative filename pattern")
             sub.add_argument("--name", help="display name for the destination project")
+            sub.add_argument("--handoff-only", action="store_true",
+                             help="export only root AGENTS.md, HANDOFF.md and one explicit thread")
         if name != "list":
             sub.add_argument("--bundle", required=True, help="portable ZIP path")
         if name == "export":
             sub.add_argument("--allow-no-chats", action="store_true", help="intentionally export a project containing only files")
-        if name in ("import", "inspect"):
+        if name in ("import", "inspect", "transcript"):
             sub.add_argument("--sha256", help="whole ZIP hash from the source machine")
         if name == "import":
             sub.add_argument("--apply", action="store_true", help="write new files and paginated records after preflight")
